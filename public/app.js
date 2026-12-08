@@ -1772,62 +1772,8 @@ async function uploadBrowserCallRecording(
     recordingMetadata
 ) {
     try {
-        const {
-            data: sessionData,
-            error: sessionError
-        } = await supabase.auth.getSession();
-
-        if (sessionError) {
-            throw sessionError;
-        }
-
-        const userId =
-            currentUserId ||
-            sessionData?.session?.user?.id ||
-            "";
-
-        if (!userId) {
-            throw new Error(
-                "No authenticated user available for recording upload."
-            );
-        }
-
-        const now = new Date();
-
-        const year =
-            now.getUTCFullYear();
-
-        const month =
-            String(
-                now.getUTCMonth() + 1
-            ).padStart(2, "0");
-
-        const uniqueId =
-            `${Date.now()}-${Math.random()
-                .toString(36)
-                .slice(2, 10)}`;
-
-        const filePath =
-            `${userId}/${year}/${month}/recording-${uniqueId}.webm`;
-
-        const {
-            error: uploadError
-        } = await supabase.storage
-            .from("call-recordings")
-            .upload(
-                filePath,
-                recordingBlob,
-                {
-                    contentType:
-                        recordingBlob.type ||
-                        "audio/webm",
-                    upsert: false
-                }
-            );
-
-        if (uploadError) {
-            throw uploadError;
-        }
+        // Recordings are stored in Cloudflare R2 by the server,
+        // which also saves the browser_call_recordings row.
 
         const recordingDuration =
             recordingMetadata.startedAt
@@ -1842,54 +1788,56 @@ async function uploadBrowserCallRecording(
                   )
                 : 0;
 
-        const {
-            data: recordingRow,
-            error: metadataError
-        } = await supabase
-            .from("browser_call_recordings")
-            .insert({
-                user_id: userId,
+        const headers = {
+            "Content-Type":
+                recordingBlob.type ||
+                "audio/webm",
 
-                call_id:
-                    recordingMetadata.callId ||
-                    null,
+            "X-Recording-Duration":
+                String(recordingDuration),
 
-                phone_number:
-                    recordingMetadata.phoneNumber ||
-                    null,
-
-                direction:
+            "X-Call-Direction":
+                encodeURIComponent(
                     recordingMetadata.direction ||
-                    "Outbound",
+                    "Outbound"
+                )
+        };
 
-                duration:
-                    recordingDuration,
+        if (recordingMetadata.callId) {
+            headers["X-Call-Id"] =
+                encodeURIComponent(
+                    recordingMetadata.callId
+                );
+        }
 
-                file_path:
-                    filePath,
+        if (recordingMetadata.phoneNumber) {
+            headers["X-Phone-Number"] =
+                encodeURIComponent(
+                    recordingMetadata.phoneNumber
+                );
+        }
 
-                file_size:
-                    recordingBlob.size,
+        const response = await authFetch(
+            "/api/browser-recordings/upload",
+            {
+                method: "POST",
+                headers,
+                body: recordingBlob
+            }
+        );
 
-                mime_type:
-                    recordingBlob.type ||
-                    "audio/webm"
-            })
-            .select()
-            .single();
+        const data = await response.json();
 
-        if (metadataError) {
-
-            await supabase.storage
-                .from("call-recordings")
-                .remove([filePath]);
-
-            throw metadataError;
+        if (!response.ok || !data.success) {
+            throw new Error(
+                data.error ||
+                "Unable to save call recording."
+            );
         }
 
         console.log(
             "☁️ CALL RECORDING UPLOADED:",
-            recordingRow
+            data.recording
         );
 
     } catch (error) {

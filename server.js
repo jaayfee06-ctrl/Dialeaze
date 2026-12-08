@@ -9,6 +9,9 @@ const path = require("path");
 
 dotenv.config();
 
+// Loaded after dotenv so it can read the R2_* settings.
+const r2Recordings = require("./r2-recordings");
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -8833,6 +8836,152 @@ app.post("/api/signalwire/voicemail-recording-callback", async (req, res) => {
         return res.sendStatus(200);
     }
 });
+// =========================================================
+// UPLOAD BROWSER CALL RECORDING (stored in Cloudflare R2)
+// Body: raw audio. Call details are sent as headers.
+// =========================================================
+
+app.post(
+    "/api/browser-recordings/upload",
+    express.raw({
+        type: () => true,
+        limit: "100mb"
+    }),
+    async (req, res) => {
+        let filePath = null;
+
+        try {
+            const auth = await authenticateRequest(req);
+
+            if (!auth.success) {
+                return res.status(auth.status).json({
+                    success: false,
+                    error: auth.error
+                });
+            }
+
+            if (!r2Recordings.r2Configured) {
+                return res.status(500).json({
+                    success: false,
+                    error: "Recording storage is not configured on the server."
+                });
+            }
+
+            const audio = req.body;
+
+            if (!Buffer.isBuffer(audio) || audio.length === 0) {
+                return res.status(400).json({
+                    success: false,
+                    error: "Recording file is empty."
+                });
+            }
+
+            const userId = auth.user.id;
+
+            const mimeType =
+                String(req.get("content-type") || "audio/webm")
+                    .slice(0, 100);
+
+            const readHeader = name => {
+                const value = req.get(name);
+                return value
+                    ? decodeURIComponent(value).slice(0, 200)
+                    : null;
+            };
+
+            const duration = Math.max(
+                0,
+                Math.floor(Number(req.get("x-recording-duration")) || 0)
+            );
+
+            const key =
+                r2Recordings.buildRecordingKey(userId, mimeType);
+
+            filePath =
+                await r2Recordings.uploadRecordingToR2(
+                    key,
+                    audio,
+                    mimeType
+                );
+
+            const insertResponse = await fetch(
+                `${SUPABASE_URL}/rest/v1/browser_call_recordings`,
+                {
+                    method: "POST",
+                    headers: {
+                        Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+                        apikey: SUPABASE_SECRET_KEY,
+                        "Content-Type": "application/json",
+                        Prefer: "return=representation"
+                    },
+                    body: JSON.stringify({
+                        user_id: userId,
+                        call_id: readHeader("x-call-id"),
+                        phone_number: readHeader("x-phone-number"),
+                        direction:
+                            readHeader("x-call-direction") || "Outbound",
+                        duration,
+                        file_path: filePath,
+                        file_size: audio.length,
+                        mime_type: mimeType
+                    })
+                }
+            );
+
+            const insertData = await insertResponse.json();
+
+            if (!insertResponse.ok) {
+                // Do not leave an orphaned file in R2.
+                await r2Recordings
+                    .deleteRecordingFromR2(filePath)
+                    .catch(() => {});
+
+                console.error(
+                    "❌ Browser recording row insert failed:",
+                    insertData
+                );
+
+                return res.status(500).json({
+                    success: false,
+                    error: "Unable to save call recording."
+                });
+            }
+
+            const recordingRow =
+                Array.isArray(insertData) ? insertData[0] : insertData;
+
+            console.log("☁️ CALL RECORDING SAVED TO R2:", {
+                id: recordingRow?.id,
+                userId,
+                size: audio.length
+            });
+
+            return res.json({
+                success: true,
+                recording: recordingRow
+            });
+
+        } catch (error) {
+            console.error(
+                "❌ Browser recording upload error:",
+                error
+            );
+
+            if (filePath) {
+                await r2Recordings
+                    .deleteRecordingFromR2(filePath)
+                    .catch(() => {});
+            }
+
+            return res.status(500).json({
+                success: false,
+                error: "Unable to save call recording."
+            });
+        }
+    }
+);
+
+
 app.get("/api/call-recordings", async (req, res) => {
     try {
         const auth = await authenticateRequest(req);
@@ -9076,6 +9225,28 @@ app.get("/api/call-recordings", async (req, res) => {
                             null;
 
                         if (
+                            r2Recordings.isR2Path(
+                                recording.file_path
+                            )
+                        ) {
+
+                            try {
+
+                                recordingUrl =
+                                    await r2Recordings.getR2PlaybackUrl(
+                                        recording.file_path
+                                    );
+
+                            } catch (signError) {
+
+                                console.error(
+                                    "❌ R2 recording signed URL error:",
+                                    signError
+                                );
+
+                            }
+
+                        } else if (
                             recording.file_path
                         ) {
 
@@ -15631,6 +15802,11 @@ app.use((req, res) => {
 // =========================================================
 // START SERVER
 // =========================================================
+  r2Recordings.startRecordingCleanupSchedule(
+      SUPABASE_URL,
+      SUPABASE_SECRET_KEY
+  );
+
   app.listen(PORT, () => {
 
     console.log("");
